@@ -171,6 +171,17 @@ class Terminal:
             # Cursor visible last, so it lands in a clean state.
             self.write_raw(ESC + "?25h")
 
+    def cleanup(self):
+        """Clean up terminal state before application exit.
+
+        Restores cursor visibility, removes scroll region restrictions,
+        resets colours to defaults. Safe to call multiple times.
+        
+        This is a public API that should be called explicitly by applications
+        when they want to ensure proper terminal cleanup, even though
+        restore_terminal_state is also registered via atexit as a safety net."""
+        self.restore_terminal_state()
+
     # ------------------------------------------------------------------ #
     # Scroll region (public primitives; DECSTBM).
     # ------------------------------------------------------------------ #
