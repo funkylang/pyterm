@@ -14,6 +14,7 @@ for user input with show_cursor().
 import atexit
 import os
 import sys
+import termios
 import threading
 
 
@@ -45,6 +46,13 @@ class Terminal:
         # Autowrap is a precondition of our position model (characters written
         # at the last column wrap, they must not be dropped).
         self._owns_device_state = False
+        # Application-mode state (set by enter()).
+        self._app_mode = False
+        self._original_termios = None
+        # Whether exit() restores the pre-enter() cursor position (ESC u).
+        # Disable for apps that deliberately leave content on screen and want
+        # the shell prompt to continue after it.
+        self.restore_cursor = True
         if self._is_tty():
             self.write_raw(ESC + "?25l" + ESC + "?7h")
             self._owns_device_state = True
@@ -146,6 +154,61 @@ class Terminal:
         self.write_raw(ESC + "?25l")
 
     # ------------------------------------------------------------------ #
+    # Application mode (raw input + app display state).
+    # ------------------------------------------------------------------ #
+
+    def enter(self):
+        """Enter application mode: raw keyboard input, hidden cursor,
+        saved cursor position for later restoration.
+
+        The terminal is left on its normal screen buffer (no alternate
+        screen), so the app's output stays in scrollback after exit.
+        No-op on non-tty streams. Idempotent; pair with exit()."""
+        if self._app_mode or not self._is_tty():
+            return
+        self._original_termios = termios.tcgetattr(0)
+
+        # Raw mode: no line buffering, no echo. ISIG left as-is, so
+        # Ctrl-C still raises KeyboardInterrupt unless the app wants
+        # it as data (see Key.CTRL_C in pyterm.keys).
+        mode = list(self._original_termios)
+        # No CR->LF input translation (ICRNL off, as in Funky's MAP_CR=false
+        # default and tty.setraw): RETURN must arrive as 0x0d so the key
+        # scanner can distinguish it from CTRL_J (0x0a).
+        mode[0] &= ~termios.ICRNL
+        mode[3] &= ~(termios.ICANON | termios.ECHO)
+        mode[6][termios.VMIN] = 1
+        mode[6][termios.VTIME] = 0
+        termios.tcsetattr(0, termios.TCSADRAIN, mode)
+
+        # Save cursor position so exit() can restore it.
+        self.write_raw(ESC + "33s")
+        self._app_mode = True
+
+    def exit(self):
+        """Exit application mode: restore original terminal attributes and
+        saved cursor position. Idempotent; safe to call from finally blocks
+        AND via atexit (restore_terminal_state delegates here)."""
+        if not self._app_mode or not self._owns_device_state:
+            return
+        with self.lock:
+            # Restore the full original termios state.
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, self._original_termios)
+            except termios.error:
+                pass
+            # Restore colours + scroll region and show the cursor so the
+            # shell resumes cleanly. Only restore the saved cursor position
+            # when the app hasn't opted out (it then positions the cursor
+            # itself, e.g. after leaving conversation content on screen).
+            self.write_raw(ESC + "r")
+            self.write_raw(ESC + "0m")
+            if self.restore_cursor:
+                self.write_raw(ESC + "u")
+            self.write_raw(ESC + "?25h")
+        self._app_mode = False
+
+    # ------------------------------------------------------------------ #
     # Terminal attribute restoration (exit).
     # ------------------------------------------------------------------ #
 
@@ -158,6 +221,9 @@ class Terminal:
         safe to call explicitly; idempotent. Autowrap (DECAWM) is left ON:
         we force it as a position-model precondition and the prior state is
         not queryable without a blocking read from stdin."""
+        # Application-mode cleanup first (termios + cursor position); it is
+        # idempotent, so calling it here AND from app code is safe.
+        self.exit()
         if not self._owns_device_state:
             return
         with self.lock:
