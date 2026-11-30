@@ -6,9 +6,10 @@ Truecolour, full VT escapes, UTF-8. See concepts/pyterm.txt for the design.
 
 from pyterm.colors import *  # noqa: F401,F403
 from pyterm.colors import __all__ as _colour_names
-from pyterm.terminal import Terminal
+from pyterm.terminal import Terminal, char_width, display_width
 from pyterm.window import Window
 from pyterm.keys import Key, KeyScanner
 from pyterm.editor import Editor
 
-__all__ = ["Terminal", "Window", "Key", "KeyScanner", "Editor"] + list(_colour_names)
+__all__ = ["Terminal", "Window", "Key", "KeyScanner", "Editor",
+           "char_width", "display_width"] + list(_colour_names)

@@ -69,6 +69,30 @@ class Window:
             self.term.println(text)
             self.row, self.col = self.term.row, self.term.col
 
+    # Streaming word-safe output (delegates to Terminal).
+    # See Terminal.print_wrapped for details on behavior.
+
+    def print_wrapped(self, text):
+        """Append streaming text and emit complete lines up to the last whitespace."""
+        with self.term.lock:
+            self.activate()
+            result = self.term.print_wrapped(text)
+            self.row, self.col = self.term.row, self.term.col
+            return result
+
+    def pending_wrapped(self):
+        """The portion of streamed text still held back (incomplete line)."""
+        with self.term.lock:
+            return self.term.pending_wrapped()
+
+    def finish_wrapped(self):
+        """Flush any remaining wrapped text, ending the current stream."""
+        with self.term.lock:
+            self.activate()
+            result = self.term.finish_wrapped()
+            self.row, self.col = self.term.row, self.term.col
+            return result
+
     def clear(self):
         """Erase the whole band with the window's colours."""
         with self.term.lock:
