@@ -171,8 +171,8 @@ class EditWindow:
 
         changed = [r for r, t in layout if old_rows.get(r) != t]
         removed = [r for r in old_rows if r not in new_rows]
-        if not changed and not removed:
-            return  # nothing visible differs — emit nothing (no flicker)
+        # NB: no early-return here — a cursor-only move has zero row diffs but
+        # still needs the CUP write below or the hardware cursor goes stale.
 
         chunks = []
         for row in sorted(changed):
@@ -253,10 +253,11 @@ class EditWindow:
 
         # Advance cursor past the inserted text. When newlines are present the
         # insertion spans multiple logical lines, so the line index must move
-        # down by the number of new segments created.
+        # down by the number of new segments created; the column lands after
+        # the last segment — before `right`, which pre-existed the insertion.
         if len(segments) > 1:
             self.cursor_line += (len(segments) - 1)
-            self.cursor_col = len(segments[-1]) + len(right)
+            self.cursor_col = len(segments[-1])
         else:
             self.cursor_col += len(text)
 
