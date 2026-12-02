@@ -10,11 +10,12 @@ to be dropped into any application:
                    grows upwards from it (the classic composer placement).
       grow="down": the anchor row is the band's fixed TOP edge; the band
                    grows downwards from it.
-  - The band holds one visual line of the document per screen row, up to
-    max_height rows. When the wrapped document exceeds max_height rows,
-    the view scrolls (scroll_offset) so the cursor line stays visible:
-    typing at the bottom edge scrolls up, backspacing across the top edge
-    scrolls down.
+  - The band holds one physical row per screen row, up to max_height rows.
+    A visual line overflowing the terminal width is hard-cut into several
+    physical rows for display only (the data model stays uncut). When the
+    document exceeds max_height physical rows, the view scrolls
+    (scroll_offset) so the cursor row stays visible: typing at the bottom
+    edge scrolls up, backspacing across the top edge scrolls down.
   - Rendering is flicker-free: a cache of emitted row text lets render()
     write only changed rows and blank rows the band no longer uses, all in
     one flushed stream. A no-op render emits nothing.
@@ -27,8 +28,40 @@ are 1-based terminal rows.
 """
 
 from pyterm.keys import Key
-from pyterm.terminal import display_width
+from pyterm.terminal import char_width, display_width
 from pyterm.word_wrap_editor import Line, WordWrapEditor, width_of, wrap_text
+
+
+def physical_rows(text, width):
+    """Split text into physical screen rows of at most `width` cells.
+
+    Display-only projection (TEDI leaves mid-word cutting to the renderer):
+    an overflowing line is hard-cut so no physical row exceeds the terminal;
+    a fitting line passes through as a single row. The document model itself
+    is never cut — this only shapes what gets drawn.
+    """
+    if not text or width_of(text) <= width:
+        return [text]
+    rows = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        w = 0
+        i = pos
+        while i < n:
+            cw = char_width(text[i])
+            if w + cw > width:
+                break
+            w += cw
+            i += 1
+        if i == pos:
+            # A single glyph wider than the whole row: emit it alone.
+            rows.append(text[pos])
+            pos += 1
+            continue
+        rows.append(text[pos:i])
+        pos = i
+    return rows
 
 
 class EditWindow:
@@ -58,7 +91,7 @@ class EditWindow:
 
         # Document + visual cursor: one model, shared with nothing else.
         self.editor = WordWrapEditor(max_width=self.width)
-        self.scroll_offset = 0   # visual line at the top of the band
+        self.scroll_offset = 0   # physical row at the top of the band
         self._rendered = {}      # row -> last emitted text (content cache)
 
     # ------------------------------------------------------------------ #
@@ -67,8 +100,49 @@ class EditWindow:
 
     @property
     def width(self):
-        """Editor column budget: terminal width minus one right-margin cell."""
-        return self.term.width - 1
+        """Editor column budget: the terminal's full width.
+
+        Text may fill every column including the last; the hardware cursor
+        sits one cell past the visible text, which at the right edge is
+        clamped by the terminal (it stays on the last character).
+        """
+        return self.term.width
+
+    def _physical_doc(self):
+        """All physical rows of the document, top to bottom.
+
+        The display projection: every visual line hard-split so no row
+        exceeds the terminal width (TEDI leaves that cutting to the
+        renderer). This list is what layout() and cursor mapping index.
+        """
+        width = self.term.width
+        phys = []
+        for line in self.editor.lines:
+            text = line.text if line is not None else ""
+            phys.extend(physical_rows(text, width))
+        return phys
+
+    def _cursor_physical_row(self):
+        """Index of the cursor's physical row within the whole document."""
+        width = self.term.width
+        row = 0
+        for y, line in enumerate(self.editor.lines):
+            text = line.text if line is not None else ""
+            chunks = physical_rows(text, width)
+            if y > self.editor.cursor_y:
+                break
+            if y == self.editor.cursor_y:
+                # The chunk covering cursor_x; a floating cursor stays on
+                # its line's last chunk.
+                x = self.editor.cursor_x
+                for i, chunk in enumerate(chunks):
+                    cw = width_of(chunk)
+                    if x <= cw:
+                        return row + i
+                    x -= cw
+                return row + len(chunks) - 1
+            row += len(chunks)
+        return max(row - 1, 0)
 
     def _band_first_row(self, count):
         """Screen row of the band's first row for a band of `count` rows."""
@@ -79,37 +153,36 @@ class EditWindow:
     def layout(self):
         """Current visual state as (row, text) pairs.
 
-        Rows run through the visible slice of the wrapped document in band
-        order; the band's fixed edge stays put while it grows/shrinks and
-        scrolls.
+        Physical rows in band order — the visible slice of the document's
+        display projection; the band's fixed edge stays put while it
+        grows/shrinks and scrolls.
         """
-        visible = self.editor.lines[
-            self.scroll_offset:self.scroll_offset + self.max_height]
+        doc_rows = self._physical_doc()
+        visible = doc_rows[self.scroll_offset:self.scroll_offset + self.max_height]
         first_row = self._band_first_row(len(visible))
-        return [(first_row + i, line.text if line is not None else "")
-                for i, line in enumerate(visible)]
+        return list(zip(range(first_row, first_row + len(visible)), visible))
 
     def cursor_position(self):
         """(row, col) of the cursor in screen coordinates."""
-        visible_count = len(self.editor.lines[self.scroll_offset:])
-        count = min(visible_count, self.max_height)
+        count = min(len(self._physical_doc()), self.max_height)
         first_row = self._band_first_row(count)
-        band_index = max(0, min(self.editor.cursor_y - self.scroll_offset,
+        band_index = max(0, min(self._cursor_physical_row() - self.scroll_offset,
                                 max(count - 1, 0)))
         return first_row + band_index, self.editor.cursor_x + 1
 
     def _clamp_scroll(self):
-        """Keep the cursor line inside the visible band window."""
-        n = len(self.editor.lines)
-        if self.scroll_offset > max(0, n - self.max_height):
-            self.scroll_offset = max(0, n - self.max_height)
-        if self.editor.cursor_y < self.scroll_offset:
+        """Keep the cursor's physical row inside the visible band window."""
+        n_phys = len(self._physical_doc())
+        if self.scroll_offset > max(0, n_phys - self.max_height):
+            self.scroll_offset = max(0, n_phys - self.max_height)
+        cursor_row = self._cursor_physical_row()
+        if cursor_row < self.scroll_offset:
             # Typed/deleted our way back above the window: follow up.
-            self.scroll_offset = self.editor.cursor_y
-        elif self.editor.cursor_y >= self.scroll_offset + self.max_height:
+            self.scroll_offset = cursor_row
+        elif cursor_row >= self.scroll_offset + self.max_height:
             # Reached or passed the window's bottom edge: scroll so the
-            # cursor line becomes the band's last row.
-            self.scroll_offset = self.editor.cursor_y - self.max_height + 1
+            # cursor row becomes the band's last row.
+            self.scroll_offset = cursor_row - self.max_height + 1
 
     # ------------------------------------------------------------------ #
     # Rendering.
