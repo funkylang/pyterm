@@ -91,6 +91,18 @@ def _ed(text="", w=10):
     return e
 
 
+def _paras(text, w=10):
+    """Multi-paragraph editor: \\n splits into separate logical lines."""
+    e = WordWrapEditor(max_width=w)
+    lines = []
+    for segment in text.split("\n"):
+        lines.extend(wrap_text(segment, w))
+    if not lines:
+        lines = [Line("", is_continuation=False)]
+    e.lines = lines
+    return e
+
+
 def test_move_left_across_soft_break():
     e = _ed("one two three", 5)
     # Visual: "one" / "two" / "three"
@@ -235,6 +247,87 @@ def test_newline_on_soft_break_promotes_continuation():
     assert e.insert_newline() is True
     # The first continuation is promoted; the second stays a continuation.
     assert [l.is_continuation_line for l in e.lines] == [False, False, True]
+
+
+# --------------------------------------------------------------------------- #
+# Logical-line deletion (TEDI ctrl bindings).
+# --------------------------------------------------------------------------- #
+
+def test_ctrl_k_deletes_middle_line():
+    e = _paras("one\ntwo\nthree", 10)
+    e.cursor_x, e.cursor_y = 0, 1          # on "two"
+    assert e.delete_line() is True
+    assert to_text(e.lines) == "one\nthree"
+    # TEDI keeps (x, y): the next line now sits at the cursor's index.
+    assert (e.cursor_x, e.cursor_y) == (0, 1)
+    assert e.visual_line().text == "three"
+
+
+def test_ctrl_k_deletes_last_line_keeps_document():
+    e = _paras("one\ntwo", 10)
+    e.cursor_x, e.cursor_y = 2, 1          # on "two" (the last line)
+    assert e.delete_line() is True
+    assert to_text(e.lines) == "one"
+    # Cursor clamps onto the surviving line.
+    assert (e.cursor_x, e.cursor_y) == (2, 0)
+
+
+def test_ctrl_k_on_single_line_leaves_empty_buffer():
+    e = _ed("only", 10)
+    assert e.delete_line() is True
+    assert to_text(e.lines) == ""
+    assert len(e.lines) == 1 and e.lines[0].text == ""
+
+
+def test_ctrl_k_deletes_only_paragraph_when_wrapped():
+    # A wrapped paragraph is ONE logical line: kill it whole.
+    e = _paras("aaa bbb ccc\nddd", 6)      # "aaa" / "bbb" / "ccc" / "ddd"
+    e.cursor_x, e.cursor_y = 0, 1          # on a continuation of the head
+    assert e.delete_line() is True
+    assert to_text(e.lines) == "ddd"
+    assert (e.cursor_x, e.cursor_y) == (0, 0)
+
+
+def test_ctrl_backspace_kills_line_prefix():
+    e = _ed("hello world", 20)
+    e.cursor_x, e.cursor_y = 6, 0          # before the "w" (cell 6)
+    assert e.delete_to_line_start() is True
+    # Only what left of the cursor was cut.
+    assert to_text(e.lines) == "world"
+    assert (e.cursor_x, e.cursor_y) == (0, 0)
+
+
+def test_ctrl_backspace_at_line_start_joins_previous():
+    e = _paras("abc\ndef", 10)
+    e.cursor_x, e.cursor_y = 0, 1          # at the head of "def"
+    assert e.delete_to_line_start() is True
+    assert to_text(e.lines) == "abcdef"
+    assert (e.cursor_x, e.cursor_y) == (0, 0)
+
+
+def test_ctrl_backspace_at_first_line_is_noop():
+    e = _paras("abc\ndef", 10)
+    e.cursor_x, e.cursor_y = 0, 0
+    assert e.delete_to_line_start() is False
+    assert to_text(e.lines) == "abc\ndef"
+
+
+def test_ctrl_delete_kills_line_suffix():
+    e = _ed("hello world", 20)
+    e.cursor_x, e.cursor_y = 6, 0          # before the "w" (cell 6)
+    assert e.delete_to_line_end() is True
+    # The space at cell 5 survives; the cursor does not move (it floats).
+    assert to_text(e.lines) == "hello "
+    assert (e.cursor_x, e.cursor_y) == (6, 0)
+
+
+def test_ctrl_delete_at_line_start_kills_whole_line():
+    e = _paras("abc\ndef", 10)
+    e.cursor_x, e.cursor_y = 0, 0          # at the head of "abc"
+    assert e.delete_to_line_end() is True
+    assert to_text(e.lines) == "def"
+    # (x, y) kept: the next line now sits at the cursor's index.
+    assert (e.cursor_x, e.cursor_y) == (0, 0)
 
 
 # --------------------------------------------------------------------------- #

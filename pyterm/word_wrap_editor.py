@@ -289,6 +289,12 @@ class WordWrapEditor:
             return self.delete_left()
         if key in (Key.DELETE, Key.CTRL_D):
             return self.delete_right()
+        if key == Key.CTRL_BACKSPACE:
+            return self.delete_to_line_start()
+        if key == Key.CTRL_DELETE:
+            return self.delete_to_line_end()
+        if key == Key.CTRL_K:
+            return self.delete_line()
         if key in (Key.CURSOR_LEFT, Key.SHIFT_CURSOR_LEFT):
             return self.move_left()
         if key in (Key.CURSOR_RIGHT, Key.SHIFT_CURSOR_RIGHT):
@@ -482,6 +488,99 @@ class WordWrapEditor:
             ln.is_continuation_line = ln is not rebuilt[0]
         self.lines[par_y:last_y + 1] = rebuilt
         self._restore_cursor(par_y, min(offset, len(new_text)))
+        return True
+
+    # -- logical-line deletion (TEDI ctrl bindings) -------------------------
+
+    def delete_to_line_start(self):
+        """Kill from the start of the current logical line to the cursor.
+
+        If the cursor already sits at the line's first character, the kill
+        extends across the preceding hard break: the previous paragraph is
+        joined with this one. The cursor lands at the leftmost character of
+        what remains (TEDI: delete_to_line_start, ctrl-backspace).
+        """
+        par_y = get_par_y(self.cursor_y, self.lines)
+        offset = self._logical_cursor_offset()
+        last_y = find_last_line_of_paragraph(self.lines, par_y)
+
+        if offset > 0:
+            # Cut the paragraph's own prefix before the cursor.
+            joined = self._paragraph_text(par_y)
+            rebuilt = wrap_text(joined[offset:], self.max_width)
+            for ln in rebuilt:
+                ln.is_continuation_line = ln is not rebuilt[0]
+            self.lines[par_y:last_y + 1] = rebuilt
+            self._restore_cursor(par_y, 0)
+            return True
+
+        # On the paragraph's first character: join with the paragraph above.
+        if par_y == 0:
+            return False
+        prev_y = get_par_y(par_y - 1, self.lines)
+        combined = (self._paragraph_text(prev_y)
+                    + self._paragraph_text(par_y))
+        rebuilt = wrap_text(combined, self.max_width)
+        for ln in rebuilt:
+            ln.is_continuation_line = ln is not rebuilt[0]
+        self.lines[prev_y:last_y + 1] = rebuilt
+        # TEDI parks the cursor at the leftmost character.
+        self._restore_cursor(prev_y, 0)
+        return True
+
+    def delete_to_line_end(self):
+        """Kill from the cursor to the end of the current logical line; the
+        cursor does not move. On the line's first character the whole
+        paragraph is removed and the one below moves up (TEDI:
+        delete_to_line_end, ctrl-delete)."""
+        par_y = get_par_y(self.cursor_y, self.lines)
+        offset = self._logical_cursor_offset()
+        last_y = find_last_line_of_paragraph(self.lines, par_y)
+        joined = self._paragraph_text(par_y)
+
+        if offset >= len(joined):
+            # Nothing to the right within this paragraph. When the cursor
+            # floats past the visible text, pull it back one cell.
+            if offset > width_of(self.visual_line().text):
+                self.cursor_x -= 1
+                return True
+            return False
+
+        if offset == 0:
+            # Kill the entire paragraph; the next line becomes the cursor's.
+            del self.lines[par_y:last_y + 1]
+            if not self.lines:
+                self.lines = [Line("", is_continuation=False)]
+            self.cursor_y = min(par_y, len(self.lines) - 1)
+            line = self.lines[self.cursor_y]
+            self.cursor_x = min(self.cursor_x,
+                                width_of(line.text)) if line else 0
+            return True
+
+        rebuilt = wrap_text(joined[:offset], self.max_width)
+        for ln in rebuilt:
+            ln.is_continuation_line = ln is not rebuilt[0]
+        self.lines[par_y:last_y + 1] = rebuilt
+        # The cursor keeps its logical offset; re-resolve it on the cut text.
+        self._restore_cursor(par_y, min(offset, len(joined[:offset])))
+        return True
+
+    def delete_line(self):
+        """Remove the whole logical line under the cursor (TEDI: delete_line,
+        ctrl-k). The visual index it occupied now belongs to the next
+        paragraph; the buffer keeps at least one empty line."""
+        par_y = get_par_y(self.cursor_y, self.lines)
+        last_y = find_last_line_of_paragraph(self.lines, par_y)
+        del self.lines[par_y:last_y + 1]
+        if not self.lines:
+            self.lines = [Line("", is_continuation=False)]
+            self.cursor_y, self.cursor_x = 0, 0
+            return True
+        # TEDI keeps (x, y): same coordinates, one line up in content.
+        self.cursor_y = min(par_y, len(self.lines) - 1)
+        line = self.lines[self.cursor_y]
+        self.cursor_x = min(self.cursor_x,
+                            width_of(line.text)) if line else 0
         return True
 
     # -- internal helpers ----------------------------------------------------------
