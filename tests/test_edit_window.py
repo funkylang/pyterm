@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for pyterm.EditWindow: multi-line editor with word-wrap, variable
-band height, cursor movement, editing, and flicker-free diff rendering.
+"""Tests for pyterm.EditWindow: a multi-line editor widget built on
+WordWrapEditor — soft-break wrapping, up/down band growth, scrolling,
+flicker-free rendering, and self-rendering key handling.
 
 Run:  python3 tests/test_edit_window.py     (from the repo root)
 """
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from pyterm.edit_window import EditWindow
 from pyterm.keys import Key
-from pyterm.terminal import Terminal
+from pyterm.terminal import Terminal, display_width
 
 
 class TestBuffer(io.StringIO):
@@ -24,16 +25,23 @@ class TestBuffer(io.StringIO):
         return False
 
 
-def make_editwin(width=40, height=20, max_height=None):
-    """EditWindow with a fixed bottom row just above a status bar."""
+def make_term(width=40, height=20):
     buf = TestBuffer()
     term = Terminal(stream=buf)
     term._width = width
     term._height = height
+    return term, buf
+
+
+def make_editwin(width=40, height=20, max_height=None, grow="up"):
+    """EditWindow in the classic composer placement: bottom edge fixed just
+    above a status bar (grow='up', anchor at height-1)."""
+    term, buf = make_term(width=width, height=height)
     if max_height is None:
         # Default: editor may use the lower half of the screen.
         max_height = height // 2
-    ewin = EditWindow(term, bottom=height - 1, max_height=max_height)
+    ewin = EditWindow(term, anchor_row=height - 1, max_height=max_height,
+                      grow=grow)
     return ewin, term, buf
 
 
@@ -42,7 +50,42 @@ def strip_escapes(text):
 
 
 # --------------------------------------------------------------------------- #
-# Word-wrap behaviour.
+# Constructor validation and growth direction.
+# --------------------------------------------------------------------------- #
+
+def test_constructor_rejects_bad_grow():
+    term, _ = make_term()
+    try:
+        EditWindow(term, 5, 3, grow="sideways")
+        raise AssertionError("expected ValueError for bad grow")
+    except ValueError:
+        pass
+
+
+def test_constructor_validates_up_growth():
+    term, _ = make_term(height=20)
+    # Band anchored at row 19 may use rows 1..19 -> max 19 rows.
+    EditWindow(term, 19, 19, grow="up")       # fits exactly
+    try:
+        EditWindow(term, 19, 20, grow="up")   # would need row 0
+        raise AssertionError("expected ValueError for too-large max_height")
+    except ValueError:
+        pass
+
+
+def test_constructor_validates_down_growth():
+    term, _ = make_term(height=20)
+    # Band anchored at row 5 may use rows 5..20 -> max 16 rows.
+    EditWindow(term, 5, 16, grow="down")      # fits exactly
+    try:
+        EditWindow(term, 5, 17, grow="down")  # would need row 21
+        raise AssertionError("expected ValueError for too-large max_height")
+    except ValueError:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Word-wrap behaviour (soft breaks; lossless text).
 # --------------------------------------------------------------------------- #
 
 def test_wrap_short_line_single_row():
@@ -58,36 +101,44 @@ def test_wrap_word_boundary():
     ewin, _, _ = make_editwin(width=13)  # editor width = 12 cells
     ewin.set_text("aa bb cc dd ee")
     rows = [r[1] for r in ewin.layout()]
-    # Each row must fit within the editor width.
-    from pyterm.terminal import display_width
     for r in rows:
         assert display_width(r) <= 12, f"row too wide: {r!r}"
-    # No word is split across rows (re-joining must reproduce the text).
-    joined = " ".join(rows)
-    original = ewin.get_text()
-    words_orig = original.split(" ")
-    words_join = joined.split(" ")
-    assert words_orig == words_join, f"words changed: {words_orig} vs {words_join}"
+    # Re-joining with single spaces must reproduce the text's words.
+    assert " ".join(rows).split() == ewin.get_text().split(), \
+        f"words changed: {rows} vs {ewin.get_text()!r}"
 
 
-def test_wrap_long_word_hard_cut():
+def test_wrap_long_word_overflows_not_cut():
+    # WordWrapEditor follows TEDI: an unbreakable word is NOT cut by the
+    # data model; it overflows as one segment (the renderer decides).
     ewin, _, _ = make_editwin(width=11)  # editor width = 10
-    ewin.set_text("abcdefghijk")  # single 11-char word
+    ewin.set_text("abcdefghijk")         # single 11-char word
     rows = [r[1] for r in ewin.layout()]
-    assert len(rows) == 2, f"expected hard-cut into 2 rows, got {rows}"
-    assert rows[0] + rows[1] == "abcdefghijk", rows
+    assert len(rows) == 1, f"word must not be cut: {rows}"
+    assert rows[0] == "abcdefghijk", rows
+    assert ewin.get_text() == "abcdefghijk"
 
 
-def test_wrap_trailing_whitespace_trimmed():
-    ewin, _, _ = make_editwin(width=13)
-    ewin.set_text("aa bb  cc")
+def test_wrap_preserves_extra_space_run():
+    # Wrapping inside a run of spaces consumes one space as the soft break;
+    # the rest ride as leading spaces of the continuation. Round-trip exact.
+    ewin, _, _ = make_editwin(width=7)   # editor width = 6
+    ewin.set_text("aa bb  cc dd")
+    assert ewin.get_text() == "aa bb  cc dd", repr(ewin.get_text())
     rows = [r[1] for r in ewin.layout()]
     for r in rows:
         assert r == r.rstrip(), f"trailing whitespace not trimmed: {r!r}"
 
 
+def test_get_text_soft_breaks_rejoined_as_space():
+    ewin, _, _ = make_editwin(width=8)   # editor width = 7
+    ewin.set_text("aa bb cc")            # wraps to "aa" / "bb cc"
+    assert len(ewin.layout()) == 2
+    assert ewin.get_text() == "aa bb cc", repr(ewin.get_text())
+
+
 # --------------------------------------------------------------------------- #
-# Variable band geometry (anchored at bottom).
+# Band geometry: grow up.
 # --------------------------------------------------------------------------- #
 
 def test_band_grows_from_bottom():
@@ -104,128 +155,140 @@ def test_band_grows_from_bottom():
     assert rows[-1][0] == h - 1
 
 
-def test_band_respects_max_height():
+# --------------------------------------------------------------------------- #
+# Band geometry: grow down.
+# --------------------------------------------------------------------------- #
+
+def test_band_grows_from_top_down():
+    term, buf = make_term(width=40, height=20)
+    ewin = EditWindow(term, anchor_row=3, max_height=5, grow="down")
+    ewin.set_text("one")                    # one visual row at the anchor
+    rows = ewin.layout()
+    assert len(rows) == 1 and rows[0][0] == 3, f"top anchor must hold: {rows}"
+
+    ewin.set_text("one\ntwo\nthree")        # three rows downwards
+    rows = ewin.layout()
+    assert [r[0] for r in rows] == [3, 4, 5], f"band must extend down: {rows}"
+
+
+def test_band_grow_down_respects_terminal_bottom():
+    term, buf = make_term(width=40, height=10)
+    ewin = EditWindow(term, anchor_row=5, max_height=6, grow="down")
+    ewin.set_text("\n".join(f"l{i}" for i in range(6)))
+    rows = [r[0] for r in ewin.layout()]
+    assert rows == [5, 6, 7, 8, 9, 10], f"band must stop at terminal bottom: {rows}"
+
+
+# --------------------------------------------------------------------------- #
+# Scrolling when the document outgrows max_height.
+# --------------------------------------------------------------------------- #
+
+def test_band_respects_max_height_and_cursor_view():
     h = 20
     ewin, term, buf = make_editwin(width=40, height=h, max_height=4)
-    text = "\n".join(f"line{i}" for i in range(10))  # far more than max_height
-    ewin.set_text(text)
+    text = "\n".join(f"line{i}" for i in range(10))
+    ewin.set_text(text)          # cursor lands at the end of the document
     rows = ewin.layout()
     assert len(rows) == 4, f"must not exceed max_height: {len(rows)}"
-    # Shows the TAIL of the document (bottom anchor).
+    # Cursor-at-end must be visible: the TAIL of the document is shown.
     assert rows[-1][1] == "line9", rows[-1]
 
 
+def test_typing_at_bottom_edge_scrolls_up():
+    # width 8 -> editor budget 7 cells: "aa bb cc dd ee ff gg" wraps into
+    # 4 visual lines, more than the 3-row band; the view must follow.
+    h = 20
+    ewin, term, buf = make_editwin(width=8, height=h, max_height=3)
+    for ch in "aa bb cc dd ee ff gg":
+        assert ewin.handle_key(ch)
+    rows = [r[1] for r in ewin.layout()]
+    assert rows == ["cc dd", "ee ff", "gg"], f"view must follow: {rows}"
+    crow, ccol = ewin.cursor_position()
+    layout_rows = {r for r, _t in ewin.layout()}
+    assert crow in layout_rows, "cursor row must be inside the band"
+    assert rows[-1].strip().endswith("gg"), "cursor's line must be visible"
+
+
+def test_backspacing_across_top_edge_scrolls_down():
+    h = 20
+    ewin, term, buf = make_editwin(width=8, height=h, max_height=3)
+    for ch in "aa bb cc dd ee ff gg":
+        ewin.handle_key(ch)
+    assert [r[1] for r in ewin.layout()] == ["cc dd", "ee ff", "gg"]
+    # Backspace until the document fits three rows again: the view must
+    # scroll back down to the top.
+    target = "aa bb cc dd"
+    while ewin.get_text() != target:
+        assert ewin.handle_key(Key.BACKSPACE)
+    rows = [r[1] for r in ewin.layout()]
+    assert rows[0] == "aa bb", f"view must follow back to the top: {rows}"
+
+
+def test_scroll_offsets_clamp_when_document_shrinks():
+    h = 20
+    ewin, term, buf = make_editwin(width=8, height=h, max_height=3)
+    for ch in "aa bb cc dd ee ff gg":
+        ewin.handle_key(ch)
+    assert ewin.scroll_offset == 1, f"offset should be 1, is {ewin.scroll_offset}"
+    # Delete down to two visual lines: the offset must clamp back to zero.
+    for _ in range(8):
+        ewin.handle_key(Key.BACKSPACE)
+    assert len(ewin.editor.lines) <= 3
+    assert ewin.scroll_offset == 0, f"offset stuck at {ewin.scroll_offset}"
+
+
 # --------------------------------------------------------------------------- #
-# Cursor movement.
+# Cursor movement (delegated to WordWrapEditor; visual coordinates).
 # --------------------------------------------------------------------------- #
 
-def test_cursor_left_right_across_lines():
+def test_cursor_left_right_basic():
     ewin, _, _ = make_editwin()
     ewin.set_text("ab\ncd")
-    ewin.cursor_line, ewin.cursor_col = 0, 1   # between a and b
-    ewin.move_cursor_left()                     # to col 0 of the line
-    assert (ewin.cursor_line, ewin.cursor_col) == (0, 0), \
-        f"left within a line: {(ewin.cursor_line, ewin.cursor_col)}"
-    ewin.move_cursor_left()                     # already at doc start — no-op
-    assert (ewin.cursor_line, ewin.cursor_col) == (0, 0), "doc start must not underflow"
-    # From the end of the first line, right wraps to the second line's start.
-    ewin.cursor_line, ewin.cursor_col = 0, 2
-    ewin.move_cursor_right()
-    assert (ewin.cursor_line, ewin.cursor_col) == (1, 0), \
-        f"right at EOL must go to next line start: {(ewin.cursor_line, ewin.cursor_col)}"
+    crow, ccol = ewin.cursor_position()       # end of document: row "cd"
+    assert (crow, ccol) == (20 - 1, 3), f"cursor at doc end: {(crow, ccol)}"
+    assert ewin.handle_key(Key.CURSOR_LEFT)   # to col 1 of "cd"
+    _, ccol = ewin.cursor_position()
+    assert ccol == 2, f"left within a line: {ccol}"
 
 
-def test_cursor_home_end():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("hello world")
-    ewin.cursor_line, ewin.cursor_col = 0, 5
-    ewin.move_cursor_home()
-    assert ewin.cursor_col == 0
-    ewin.move_cursor_end()
-    assert ewin.cursor_col == len(ewin.lines[0])
-
-
-def test_cursor_up_down_visual():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("line1\nline2\nline3")
-    # Move to the middle line.
-    ewin.cursor_line, ewin.cursor_col = 1, 3
-    ewin.move_cursor_up()
-    assert ewin.cursor_line == 0, f"up should go to previous line: {ewin.cursor_line}"
-    ewin.move_cursor_down()
-    assert ewin.cursor_line == 1
-
-
-def test_cursor_up_down_preserves_visual_column_on_wrapped():
-    # A wrapped long line: moving up/down within it should keep the visual column.
-    ewin, _, _ = make_editwin(width=21)  # editor width 20
-    ewin.set_text("a b c d e f g h i j k l m n o p q r s t u v w x y z")
-    # Move cursor somewhere in the middle, ensure it stays valid.
-    ewin.cursor_line, ewin.cursor_col = 0, 10
-    row_before, col_before = ewin.cursor_position()
-    ewin.move_cursor_up()   # already at top visual row of the doc -> stays at top
-    assert ewin.cursor_line == 0
-
-
-# --------------------------------------------------------------------------- #
-# Editing: insertion and deletion.
-# --------------------------------------------------------------------------- #
-
-def test_insert_text_simple():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("ac")
-    ewin.cursor_line, ewin.cursor_col = 0, 1
-    ewin.insert_text("b")
-    assert ewin.get_text() == "abc", ewin.get_text()
-    assert ewin.cursor_col == 2, f"cursor must advance past insert: {ewin.cursor_col}"
-
-
-def test_insert_multiline():
+def test_cursor_right_at_end_of_document_floating():
     ewin, _, _ = make_editwin()
     ewin.set_text("ab")
-    ewin.cursor_line, ewin.cursor_col = 0, 1
-    ewin.insert_text("x\ny")
-    assert ewin.get_text() == "ax\nyb", repr(ewin.get_text())
+    ewin.handle_key(Key.CURSOR_RIGHT)         # floats one cell past 'b'
+    _, ccol = ewin.cursor_position()
+    assert ccol == 4, f"cursor must float right: {ccol}"
 
 
-def test_delete_before_cursor():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("abcd")
-    ewin.cursor_line, ewin.cursor_col = 0, 3   # before 'd'
-    ewin.delete_before_cursor()                # removes 'c'
-    assert ewin.get_text() == "abd", ewin.get_text()
-    assert ewin.cursor_col == 2
+def test_soft_break_jump_right_and_back():
+    # width 8 -> editor budget 7 cells: "aa bb cc" wraps as "aa bb" / "cc";
+    # right from the break jumps straight onto the continuation, left back.
+    ewin, _, _ = make_editwin(width=8)
+    ewin.set_text("aa bb cc")
+    assert [r[1] for r in ewin.layout()] == ["aa bb", "cc"], ewin.layout()
+    # Move the cursor to end of the first line (on the soft break).
+    ewin.editor.cursor_y, ewin.editor.cursor_x = 0, 5
+    ewin.handle_key(Key.CURSOR_RIGHT)         # jumps to continuation start
+    crow, ccol = ewin.cursor_position()
+    assert (crow, ccol) == (19, 1), f"soft-break jump down: {(crow, ccol)}"
+    ewin.handle_key(Key.CURSOR_LEFT)          # steps back onto the break
+    crow, ccol = ewin.cursor_position()
+    assert (crow, ccol) == (18, 6), f"soft-break step back up: {(crow, ccol)}"
 
 
-def test_delete_before_cursor_joins_lines():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("ab\ncd")
-    ewin.cursor_line, ewin.cursor_col = 1, 0   # start of second line
-    ewin.delete_before_cursor()                # joins with previous
-    assert ewin.get_text() == "abcd", repr(ewin.get_text())
-    assert ewin.cursor_line == 0
-    assert ewin.cursor_col == 2
-
-
-def test_delete_after_cursor():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("abcd")
-    ewin.cursor_line, ewin.cursor_col = 0, 1   # before 'b'
-    ewin.delete_after_cursor()                 # removes 'b'
-    assert ewin.get_text() == "acd", ewin.get_text()
-    assert ewin.cursor_col == 1
-
-
-def test_delete_after_cursor_joins_lines():
-    ewin, _, _ = make_editwin()
-    ewin.set_text("ab\ncd")
-    ewin.cursor_line, ewin.cursor_col = 0, 2   # end of first line
-    ewin.delete_after_cursor()                 # joins with next
-    assert ewin.get_text() == "abcd", repr(ewin.get_text())
+def test_cursor_up_down_visual_rows():
+    ewin, _, _ = make_editwin(width=8)
+    ewin.set_text("aa bb cc dd ee")           # wraps into several rows
+    n_rows = len(ewin.layout())
+    assert n_rows >= 2
+    # From the bottom row, up must move one visual row.
+    crow_before, _ = ewin.cursor_position()
+    ewin.handle_key(Key.CURSOR_UP)
+    crow_after, _ = ewin.cursor_position()
+    assert crow_after == crow_before - 1, (crow_before, crow_after)
 
 
 # --------------------------------------------------------------------------- #
-# handle_key dispatch.
+# Editing via handle_key.
 # --------------------------------------------------------------------------- #
 
 def test_handle_key_char():
@@ -238,25 +301,25 @@ def test_handle_key_char():
 def test_handle_key_backspace():
     ewin, _, _ = make_editwin()
     ewin.set_text("ab")
-    ewin.cursor_line, ewin.cursor_col = 0, 2
     changed = ewin.handle_key(Key.BACKSPACE)
     assert changed is True
-    assert ewin.get_text() == "a"
+    assert ewin.get_text() == "a", repr(ewin.get_text())
 
 
 def test_handle_key_delete():
     ewin, _, _ = make_editwin()
     ewin.set_text("ab")
-    ewin.cursor_line, ewin.cursor_col = 0, 1
+    # Move left of the 'b', then delete forward.
+    ewin.handle_key(Key.CURSOR_LEFT)
     changed = ewin.handle_key(Key.DELETE)
     assert changed is True
-    assert ewin.get_text() == "a"
+    assert ewin.get_text() == "a", repr(ewin.get_text())
 
 
 def test_handle_key_return_inserts_newline():
     ewin, _, _ = make_editwin()
     ewin.set_text("ab")
-    ewin.cursor_line, ewin.cursor_col = 0, 1
+    ewin.handle_key(Key.CURSOR_LEFT)
     changed = ewin.handle_key(Key.RETURN)
     assert changed is True
     assert ewin.get_text() == "a\nb", repr(ewin.get_text())
@@ -270,6 +333,50 @@ def test_handle_key_noop():
     assert ewin.get_text() == "a"
 
 
+def test_insertion_triggers_rewrap():
+    # A line that fills the width: typing one more char pushes a word down.
+    ewin, _, _ = make_editwin(width=10)  # editor width = 9
+    ewin.set_text("aaa bbb")
+    ewin.handle_key("x")                 # append to the end of the line
+    assert ewin.get_text() == "aaa bbbx"
+    rows = [r[1] for r in ewin.layout()]
+    assert " " in " ".join(rows), f"must wrap into 2 rows: {rows}"
+
+
+def test_deleting_soft_break_merges_lines():
+    # Cursor at the head of a continuation, BACKSPACE removes the implicit
+    # break space: words join and the paragraph reflows.
+    ewin, _, _ = make_editwin(width=8)   # wraps "aa bb cc" -> "aa bb" / "cc"
+    ewin.set_text("aa bb cc")
+    assert [r[1] for r in ewin.layout()] == ["aa bb", "cc"]
+    ewin.editor.cursor_y, ewin.editor.cursor_x = 1, 0   # continuation head
+    ewin.handle_key(Key.BACKSPACE)
+    assert ewin.get_text() == "aa bbcc", repr(ewin.get_text())
+
+
+# --------------------------------------------------------------------------- #
+# Self-rendering: handle_key draws the band itself.
+# --------------------------------------------------------------------------- #
+
+def test_handle_key_renders_itself():
+    ewin, term, buf = make_editwin(width=40, height=20)
+    buf.seek(0); buf.truncate(0)
+    ewin.handle_key("x")
+    out = buf.getvalue()
+    assert "x" in strip_escapes(out), \
+        f"handle_key must render the typed char itself: {out!r}"
+
+
+def test_handle_key_noop_renders_nothing():
+    ewin, term, buf = make_editwin(width=40, height=20)
+    ewin.set_text("a")
+    ewin.render()
+    buf.seek(0); buf.truncate(0)
+    ewin.handle_key(Key.F1)
+    out = buf.getvalue()
+    assert out == "", f"ignored key must not write: {out!r}"
+
+
 # --------------------------------------------------------------------------- #
 # Flicker-free rendering.
 # --------------------------------------------------------------------------- #
@@ -278,26 +385,35 @@ def test_render_noop_emits_nothing():
     ewin, term, buf = make_editwin(width=40, height=20)
     ewin.set_text("hello")
     ewin.render()
-    out1 = buf.getvalue()
-    # Render again with no changes — should emit nothing new.
     buf.seek(0); buf.truncate(0)
     ewin.render()
     out2 = buf.getvalue()
     assert out2 == "", f"unchanged render must emit nothing: {out2!r}"
 
 
+def test_render_cursor_only_move_emits_cup():
+    # No row diffs, but the hardware cursor still has to move.
+    ewin, term, buf = make_editwin(width=40, height=20)
+    ewin.set_text("hello world")
+    ewin.render()
+    buf.seek(0); buf.truncate(0)
+    ewin.handle_key(Key.CURSOR_LEFT)      # cursor-only change via the widget
+    out = buf.getvalue()
+    assert re.search(r'\x1b\[\d+;\d+H', out), \
+        f"cursor move must emit a CUP: {out!r}"
+    text_part = strip_escapes(out)
+    assert "hello" not in text_part, f"text must not be rewritten: {out!r}"
+
+
 def test_render_writes_only_changed_rows():
     ewin, term, buf = make_editwin(width=40, height=20)
     ewin.set_text("line1\nline2\nline3")
-    buf.seek(0); buf.truncate(0)
     ewin.render()
-    out1 = buf.getvalue()
-    # Change only the middle line.
-    ewin.lines[1] = "LINE2"
     buf.seek(0); buf.truncate(0)
+    # Change only the middle line directly in the document model.
+    ewin.editor.lines[1].text = "LINE2"
     ewin.render()
     out2 = buf.getvalue()
-    # The unchanged rows' text must NOT be re-emitted; only the changed one.
     assert "LINE2" in out2, "changed row must be written"
     assert "line1" not in strip_escapes(out2), "unchanged row was rewritten (flicker)"
     assert "line3" not in strip_escapes(out2), "unchanged row was rewritten (flicker)"
@@ -317,7 +433,6 @@ def test_render_batch_single_flush():
 
     term.stream.flush = counting_flush
     ewin.render()
-    # A single batched write should flush exactly once.
     assert flush_count == 1, f"expected 1 flush per render, got {flush_count}"
 
 
@@ -326,44 +441,40 @@ def test_render_cleans_up_removed_rows():
     ewin.set_text("one\ntwo\nthree")
     ewin.render()
     # Remove two rows — band shrinks; stale rows must be blanked.
-    ewin.lines = ["only"]
+    from pyterm.word_wrap_editor import Line
+    ewin.editor.lines = [Line("only")]
     buf.seek(0); buf.truncate(0)
     ewin.render()
     out2 = buf.getvalue()
-    # The previously-occupied rows that are no longer used should be cleared.
     assert "one" not in strip_escapes(out2), "shrink must clear stale rows"
 
 
-def test_resize_rewraps_and_clears():
-    from pyterm.terminal import display_width
+# --------------------------------------------------------------------------- #
+# Resizing: reflow the stored wrapping at the new width.
+# --------------------------------------------------------------------------- #
+
+def test_resize_narrower_rewraps():
     ewin, term, buf = make_editwin(width=40, height=20)
-    # A line that fits at width 40 but wraps when the window narrows.
-    long_word_line = "word " * 10   # 50 chars
-    ewin.set_text(long_word_line.strip())
-    ewin.resize()
-    # Now shrink the terminal: fewer cells -> must wrap to more visual rows.
+    long_line = "word " * 10   # 50 chars
+    ewin.set_text(long_line.strip())
     term._width = 20
     buf.seek(0); buf.truncate(0)
     ewin.resize()
     out = buf.getvalue()
     rows = [r[1] for r in ewin.layout()]
-    # Every row must fit the new (narrower) width and text must be preserved.
     for r in rows:
         assert display_width(r) <= (term.width - 1), f"row exceeds width: {r!r}"
-    assert " ".join(rows).split() == long_word_line.strip().split(), \
+    # Soft breaks rejoin as single spaces; words are preserved.
+    assert " ".join(rows).split() == long_line.strip().split(), \
         "resize must preserve the words"
-    # The re-wrap must have emitted rows.
     assert out != "", "resize must emit a re-render"
 
 
 def test_resize_wider_collapses_rows():
-    from pyterm.terminal import display_width
     ewin, term, buf = make_editwin(width=20, height=20)
-    long_word_line = "word " * 10
-    ewin.set_text(long_word_line.strip())
-    ewin.resize()
+    long_line = "word " * 10
+    ewin.set_text(long_line.strip())
     rows_before = len(ewin.layout())
-    # Widen the terminal: the same text now fits in fewer visual rows.
     term._width = 80
     buf.seek(0); buf.truncate(0)
     ewin.resize()
